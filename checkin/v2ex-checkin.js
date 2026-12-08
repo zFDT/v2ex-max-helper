@@ -31,6 +31,7 @@ const profileAuth = require('../lib/profile-auth');
 const profileLock = require('../lib/profile-lock');
 const fingerprint = require('../reader/fingerprint');
 const credentialHealth = require('../lib/credential-health');
+const twoFactor = require('../lib/two-factor');
 
 // ========== 配置 ==========
 const SCRIPT_VERSION = 'v1.4.12';
@@ -593,18 +594,46 @@ function logField(label, value) {
 function sep() { log('------------------------------------'); }
 
 // ========== 保活心跳 ==========
+// 两步验证每两周要过一次：有 TOTP 密钥就自动过闸并写回 Cookie，
+// 没有密钥时保持原有行为（后续会发「需要两步验证」告警）。
+async function ensureTwoFactor(cookie) {
+  let gate;
+  try {
+    gate = await twoFactor.solveIfRequired(cfg, cookie, {
+      userAgent: FP.userAgent,
+      acceptLanguage: FP.acceptLanguage,
+    });
+  } catch (e) {
+    log(`⚠️  两步验证自动处理失败: ${e.message}`);
+    return cookie;
+  }
+  if (!gate.required) return cookie;
+  if (!gate.solved) {
+    log(`⚠️  两步验证未自动通过 (${gate.reason}): ${gate.message || ''}`);
+    return cookie;
+  }
+  if (gate.cookie && gate.cookie !== cookie) {
+    if (!writeCookie(gate.cookie)) return cookie;
+    log('✅ 两步验证已自动通过，Cookie 已写回');
+    return gate.cookie;
+  }
+  log('✅ 两步验证已自动通过');
+  return cookie;
+}
+
 async function doPing(attempt = 0) {
   if (attempt === 0) {
     log(`🏓 V2EX Ping Start`);
     log(`Time     : ${tsNow()}`);
     sep();
   }
-  const cookie = readCookie();
+  let cookie = readCookie();
   if (!cookie) {
     log('⚠️  无 Cookie，跳过保活');
     process.exitCode = 1;
     return;
   }
+  cookie = await ensureTwoFactor(cookie);
   try {
     const response = requireSuccess(await fetchUrlFull('https://www.v2ex.com/', cookie), '保活首页');
     const { body: html, setCookies } = response;
@@ -657,7 +686,7 @@ async function doPing(attempt = 0) {
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function doCheckin(attempt = 0) {
-  const cookie = readCookie();
+  let cookie = readCookie();
   if (!cookie) {
     log('⚠️  无 Cookie，请先运行：V2EX_COOKIE="..." node v2ex-checkin.js --save-cookie');
     process.exit(1);
@@ -669,6 +698,8 @@ async function doCheckin(attempt = 0) {
     log(`Version  : ${SCRIPT_VERSION}`);
     sep();
   }
+
+  cookie = await ensureTwoFactor(cookie);
 
   try {
     logField('Action', `签到尝试 ${attempt + 1}/${MAX_ATTEMPTS}`);

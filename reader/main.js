@@ -25,6 +25,7 @@ const config  = require('../lib/config');
 const profileAuth = require('../lib/profile-auth');
 const profileLock = require('../lib/profile-lock');
 const credentialHealth = require('../lib/credential-health');
+const twoFactor = require('../lib/two-factor');
 
 // ========== 配置 ==========
 const MAX_READ_COUNT    = 1000;   // 每日阅读上限（安全兜底）
@@ -214,6 +215,33 @@ async function diagnoseWithPat(failureCode) {
   }
 }
 
+// 两步验证每两周会拦一次：配置了 TOTP 密钥就自动过闸并写回 Cookie，
+// 没有密钥时保持原有行为（verifyAndBindProfile 会报 two_factor_required）。
+async function ensureTwoFactor(cookie) {
+  let gate;
+  try {
+    gate = await twoFactor.solveIfRequired(cfg, cookie, {
+      userAgent: FP.userAgent,
+      acceptLanguage: FP.acceptLanguage,
+    });
+  } catch (e) {
+    logger.warn(`两步验证自动处理失败: ${e.message}`);
+    return cookie;
+  }
+  if (!gate.required) return cookie;
+  if (!gate.solved) {
+    logger.warn(`两步验证未自动通过: ${gate.message || gate.reason}`);
+    return cookie;
+  }
+  if (gate.cookie && gate.cookie !== cookie) {
+    config.writeFileAtomic(cfg.cookieFile, gate.cookie, { mode: 0o600 });
+    logger.ok('两步验证已自动通过，Cookie 已写回');
+    return gate.cookie;
+  }
+  logger.ok('两步验证已自动通过');
+  return cookie;
+}
+
 async function verifyAndBindProfile(cookie) {
   const result = await retryRecoverable('验证 Profile 登录态', () => profileAuth.verifyAndCompare(cfg, cookie, {
     userAgent: FP.userAgent,
@@ -291,7 +319,7 @@ async function main() {
       releaseLock();
       process.exit(1);
     }
-    await verifyAndBindProfile(cookie);
+    await verifyAndBindProfile(await ensureTwoFactor(cookie));
 
     // 初始化队列（async for sql.js）
     await queue.init();
