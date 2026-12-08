@@ -204,7 +204,10 @@ async function diagnoseWithPat(failureCode) {
   try {
     const pat = credentialHealth.readPat(cfg);
     if (!pat.value) return { code: 'unknown', advice: '' };
-    const status = await credentialHealth.readPatStatus(pat.value, { timeoutMs: 10000 });
+    const status = await credentialHealth.readPatStatus(pat.value, {
+      timeoutMs: 10000,
+      userAgent: FP.userAgent,
+    });
     return credentialHealth.explainCookieFailure(failureCode, status);
   } catch (_) {
     return { code: 'unknown', advice: '' };
@@ -216,7 +219,7 @@ async function verifyAndBindProfile(cookie) {
     userAgent: FP.userAgent,
     acceptLanguage: FP.acceptLanguage,
   }), {
-    shouldRetryResult: value => !value.ok,
+    shouldRetryResult: value => !value.ok && value.code !== 'two_factor_required',
     getResultCode: value => value.code || 'auth_unverified',
     isRetryableError: isRecoverableNetworkError,
   });
@@ -226,6 +229,7 @@ async function verifyAndBindProfile(cookie) {
     const suffix = diagnosis.advice ? `（${diagnosis.advice}）` : '';
     const error = new Error(`Profile ${cfg.profile} 认证失败: ${result.message}${suffix}`);
     if (result.code === 'cloudflare_challenge') error.code = 'CLOUDFLARE_CHALLENGE';
+    else if (result.code === 'two_factor_required') error.code = 'TWO_FACTOR_REQUIRED';
     else if (diagnosis.code === 'cookie_expired_account_ok') error.code = 'COOKIE_EXPIRED_ACCOUNT_OK';
     throw error;
   }
@@ -635,7 +639,9 @@ main().catch(async (e) => {
     stats.elapsed = activeStartTime ? elapsed(activeStartTime) : '0s';
     stats.reason = e.code === 'SESSION_EXPIRED'
       ? 'Chromium 登录态已失效，请更新 Cookie'
-      : e.code === 'COOKIE_EXPIRED_ACCOUNT_OK'
+      : e.code === 'TWO_FACTOR_REQUIRED'
+        ? 'V2EX 两步验证待验证：请在浏览器输入 6 位验证码（每两周一次）后重新导出 Cookie，Cookie 本身未失效'
+        : e.code === 'COOKIE_EXPIRED_ACCOUNT_OK'
         ? 'Cookie 已失效（PAT 心跳确认账号本身正常），更新 Cookie 即可恢复'
         : e.code === 'CLOUDFLARE_CHALLENGE'
           ? 'Cloudflare 托管挑战拦截认证探针，当前浏览器指纹或出口 IP 被判定为自动化客户端'

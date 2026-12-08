@@ -206,3 +206,31 @@ test('legacy Chromium state can only be removed inside the profile root', () => 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('two-factor pending session is reported as two_factor_required, not logged_out', () => {
+  const gate = {
+    statusCode: 200,
+    finalUrl: 'https://www.v2ex.com/2fa',
+    body: '<div class="header">V2EX › 两步验证登录</div><form method="post" action="/2fa"><input name="code"></form>',
+  };
+  assert.equal(auth.isTwoFactorPage(gate), true);
+  assert.equal(auth.diagnoseAuthPage(gate).code, 'two_factor_required');
+  assert.equal(auth.diagnoseHomePage(gate).code, 'two_factor_required');
+
+  // 只有 302 到 /2fa 的响应（跟随重定向前的形态）也要能识别
+  assert.equal(auth.isTwoFactorPage({ statusCode: 302, finalUrl: 'https://www.v2ex.com/2fa', body: '' }), true);
+  // 普通登录页不能被误判
+  assert.equal(auth.isTwoFactorPage({ statusCode: 200, body: '<a href="/signin">Sign in</a>' }), false);
+});
+
+test('verifyCookie 遇到两步验证门槛时不再回退首页探针', async () => {
+  const gate = { statusCode: 200, finalUrl: 'https://www.v2ex.com/2fa', body: '<form action="/2fa"></form>' };
+  let calls = 0;
+  const result = await auth.verifyCookie('A2=test', {
+    requestPage: async () => { calls += 1; return gate; },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'two_factor_required');
+  assert.equal(result.verificationSource, 'balance');
+  assert.equal(calls, 1);
+});

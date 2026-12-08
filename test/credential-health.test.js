@@ -172,3 +172,64 @@ test('assess 在未配置 PAT 时不产生 PAT 相关告警', async () => {
   assert.equal(report.pat.configured, false);
   assert.deepEqual(report.warnings, []);
 });
+
+test('callApi 透传浏览器 UA（Cloudflare 会拒绝无 UA 的请求）', async () => {
+  let captured = null;
+  const ok = await credentialHealth.callApi('token', '31622c80-dced-4ab1-8e10-71ea313e1ce2', {
+    userAgent: 'Custom-UA/1.0',
+    requestJson: async (_target, headers) => {
+      captured = headers;
+      return { statusCode: 200, body: JSON.stringify({ success: true, result: {} }) };
+    },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(captured['User-Agent'], 'Custom-UA/1.0');
+  assert.equal(captured.Authorization, 'Bearer 31622c80-dced-4ab1-8e10-71ea313e1ce2');
+});
+
+test('callApi 区分 Cloudflare 挑战与普通 HTTP 拒绝', async () => {
+  const challenge = await credentialHealth.callApi('token', '31622c80-dced-4ab1-8e10-71ea313e1ce2', {
+    requestJson: async () => ({
+      statusCode: 403,
+      headers: { 'cf-mitigated': 'challenge' },
+      body: '<!DOCTYPE html><title>Just a moment...</title>',
+    }),
+  });
+  assert.equal(challenge.code, 'pat_cloudflare_challenge');
+
+  const plain = await credentialHealth.callApi('token', '31622c80-dced-4ab1-8e10-71ea313e1ce2', {
+    requestJson: async () => ({ statusCode: 403, body: 'forbidden' }),
+  });
+  assert.equal(plain.code, 'pat_http_status');
+
+  // 老版本注入的 requestJson 不返回 headers 时不能崩
+  const legacy = await credentialHealth.callApi('token', '31622c80-dced-4ab1-8e10-71ea313e1ce2', {
+    requestJson: async () => ({ statusCode: 500, body: '' }),
+  });
+  assert.equal(legacy.code, 'pat_http_status');
+});
+
+test('explainCookieFailure 在 PAT 被 Cloudflare 拦截时不下「账号异常」结论', () => {
+  const blocked = { configured: true, ok: false, code: 'pat_cloudflare_challenge' };
+  const result = credentialHealth.explainCookieFailure('logged_out', blocked);
+  assert.equal(result.code, 'env_blocked');
+  assert.match(result.advice, /Cloudflare/);
+  assert.match(result.advice, /代理节点/);
+});
+
+test('assess 对 Cloudflare 拦截给出区分于凭据失败的告警文案', async () => {
+  const report = await credentialHealth.assess({
+    cookie: makeCookie(),
+    pat: '31622c80-dced-4ab1-8e10-71ea313e1ce2',
+    nowMs: ISSUED_AT * 1000 + 3 * DAY_MS,
+    requestJson: async () => ({
+      statusCode: 403,
+      headers: { 'cf-mitigated': 'challenge' },
+      body: 'Just a moment...',
+    }),
+  });
+  assert.equal(report.pat.code, 'pat_cloudflare_challenge');
+  assert.equal(report.warnings.length, 1);
+  assert.match(report.warnings[0], /代理节点/);
+  assert.doesNotMatch(report.warnings[0], /无法确认账号状态/);
+});

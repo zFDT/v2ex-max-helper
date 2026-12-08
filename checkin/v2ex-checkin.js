@@ -473,7 +473,10 @@ async function readPatStatusSafe() {
   const pat = credentialHealth.readPat(cfg);
   if (!pat.value) return { configured: false, ok: false, code: 'pat_missing', warnings: [] };
   try {
-    return await credentialHealth.readPatStatus(pat.value, { timeoutMs: 10000 });
+    return await credentialHealth.readPatStatus(pat.value, {
+      timeoutMs: 10000,
+      userAgent: FP.userAgent,
+    });
   } catch (_) {
     return { configured: true, ok: false, code: 'pat_network', warnings: [] };
   }
@@ -516,6 +519,13 @@ function parseLoginStatus(html) {
   const challenge = /cf-challenge|cf-browser-verification|challenge-platform|just a moment|attention required/i.test(body);
   if (challenge) return { logged_in: false, definitive: false, code: 'challenge_page' };
 
+  // 开启两步验证后，会话每两周需要重新输入一次 6 位验证码；
+  // 未验证的会话访问首页/签到页会被重定向到 /2fa。此时 Cookie 本身仍然有效，
+  // 不能报「Cookie 已失效」，否则会误导排查方向。
+  if (/<form\b[^>]*action=["']\/2fa["']/i.test(body) || body.includes('两步验证登录')) {
+    return { logged_in: false, definitive: true, code: 'two_factor_required' };
+  }
+
   const hasSignout = /<a\b[^>]*\bhref=["']\/signout(?:\?[^"']*)?["'][^>]*>/i.test(body);
   const hasSignin = /\b(?:href|action)=["']\/signin(?:\?[^"']*)?["']/i.test(body);
   const loggedOutText = body.includes('你要查看的页面需要先登录') || body.includes('需要先登录');
@@ -545,7 +555,7 @@ async function getOnce(cookie) {
       error.code = status.code;
       throw error;
     }
-    return { once: '', logged_in: false, already: false, days: '?' };
+    return { once: '', logged_in: false, already: false, days: '?', code: status.code };
   }
   // 签到访问也会触发登录态续期，写回刷新后的 Cookie
   const refreshedCookie = refreshCookieFromResponse(cookie, setCookies);
@@ -601,6 +611,15 @@ async function doPing(attempt = 0) {
     const status = parseLoginStatus(html);
     if (!status.logged_in) {
       if (status.definitive) {
+        if (status.code === 'two_factor_required') {
+          log('⚠️  两步验证待验证（保活检测）：Cookie 未失效，但需要 6 位验证码');
+          await notify('V2EX ⚠️ 需要两步验证',
+            '保活检测发现当前会话需要两步验证码（开启两步验证后每两周一次）。Cookie 本身未失效，请在浏览器完成验证后重新导出 Cookie。');
+          log('📢 告警已发送（如已配置推送）');
+          process.exitCode = 1;
+          log('🏓 Ping End');
+          return;
+        }
         const cross = credentialHealth.explainCookieFailure('logged_out', await readPatStatusSafe());
         log('❌ Cookie 已失效（保活检测）');
         await notify('V2EX ⚠️ Cookie 失效', cross.advice
@@ -657,6 +676,15 @@ async function doCheckin(attempt = 0) {
     let activeCookie = info.cookie || readCookie() || cookie;
 
     if (!info.logged_in) {
+      if (info.code === 'two_factor_required') {
+        logField('Status', '⚠️ 两步验证待验证');
+        log('📢 发送两步验证告警...');
+        await notify('V2EX ⚠️ 需要两步验证',
+          '签到检测发现当前会话需要两步验证码（开启两步验证后每两周一次）。Cookie 本身未失效，请在浏览器完成验证后重新导出 Cookie。');
+        sep();
+        log('📊 Summary\nPending    : 2FA\n🎯 Result  : 需要两步验证码');
+        process.exit(1);
+      }
       const cross = credentialHealth.explainCookieFailure('logged_out', await readPatStatusSafe());
       logField('Status', '❌ Cookie 已失效');
       log('📢 发送失效告警...');
